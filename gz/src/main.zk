@@ -1,0 +1,121 @@
+import "std/args" as args;
+import "std/file" as file;
+import "std/fs" as fs;
+import "zlib.h" as z;
+
+const auto CHUNK = 65536;
+
+!bool pump(z::z_stream* s, u8[] buf, file::File* out, bool deflating, i32 flush) {
+    while (true) {
+        s.next_out = buf.ptr;
+        s.avail_out = buf.len as u32;
+        auto rc = 0;
+        if (deflating) { rc = z::deflate(s, flush); } else { rc = z::inflate(s, flush); }
+        if (rc == z::Z_STREAM_ERROR || rc == z::Z_DATA_ERROR || rc == z::Z_MEM_ERROR || rc == z::Z_NEED_DICT) {
+            eprintln("gz: corrupt or truncated input");
+            return error.Corrupt;
+        }
+        out.write_all(buf[0..buf.len - s.avail_out])?;
+        if (rc == z::Z_STREAM_END) { return true; }
+        if (s.avail_out != 0) { return false; }
+    }
+}
+
+!void convert(str from, str to, bool deflating, i32 level) {
+    auto in = file::File::open_read(from) catch |e| {
+        eprintln("gz: cannot read {from}");
+        return e;
+    };
+    defer in.close() catch {};
+    auto out = file::File::create(to) catch |e| {
+        eprintln("gz: cannot write {to}");
+        return e;
+    };
+    errdefer fs::remove_file(to) catch {};
+    defer out.close() catch {};
+
+    z::z_stream s;
+    auto rc = 0;
+    if (deflating) {
+        rc = z::deflateInit2_(&s, level, z::Z_DEFLATED, 15 + 16, 8, z::Z_DEFAULT_STRATEGY, z::ZLIB_VERSION, sizeof(z::z_stream) as i32);
+    } else {
+        rc = z::inflateInit2_(&s, 15 + 32, z::ZLIB_VERSION, sizeof(z::z_stream) as i32);
+    }
+    if (rc != z::Z_OK) { return error.ZlibInit; }
+    defer {
+        if (deflating) { z::deflateEnd(&s); } else { z::inflateEnd(&s); }
+    }
+
+    u8[CHUNK] buf;
+    u8[CHUNK] obuf;
+    auto ended = false;
+    auto stream_end = false;
+    while (!ended && !stream_end) {
+        const auto n = in.read(buf[..])?;
+        s.next_in = &buf[0];
+        s.avail_in = n as u32;
+        i32 flush = z::Z_NO_FLUSH;
+        if (n == 0) { flush = z::Z_FINISH; }
+        stream_end = pump(&s, obuf[..], &out, deflating, flush)?;
+        if (n == 0) { ended = true; }
+    }
+    if (!stream_end) {
+        eprintln("gz: {from} is truncated");
+        return error.Corrupt;
+    }
+    out.flush()?;
+}
+
+!void app() {
+    auto p = args::Parser::init(c_allocator(), "gz", "Compress or expand files in the gzip format.");
+    defer p.deinit();
+    p.positional_usage("FILE...");
+    p.flag("decompress", 'd', "expand FILE.gz into FILE")?;
+    p.flag("keep", 'k', "keep the input file")?;
+    p.option("level", 'l', "compression level 1-9", "6")?;
+    p.parse()?;
+
+    const auto level = p.get_int("level")?;
+    if (level < 1 || level > 9) {
+        eprintln("gz: level must be 1-9");
+        return error.Usage;
+    }
+    if (p.rest().len == 0) {
+        p.print_usage();
+        return error.Usage;
+    }
+
+    const auto a = c_allocator();
+    const auto deflating = !p.has("decompress");
+    auto failed = false;
+    for (auto from : p.rest()) {
+        auto to = "";
+        if (deflating) {
+            to = str_concat(a, [from, ".gz"])?;
+        } else if (str_ends_with(from, ".gz") && from.len > 3) {
+            to = a.dup(from[0..from.len - 3])?;
+        } else {
+            eprintln("gz: {from} does not end in .gz");
+            failed = true;
+            continue;
+        }
+        defer a.free(to);
+        if (fs::exists(to)) {
+            eprintln("gz: {to} already exists");
+            failed = true;
+            continue;
+        }
+        convert(from, to, deflating, level as i32) catch {
+            failed = true;
+            continue;
+        };
+        if (!p.has("keep")) { fs::remove_file(from)?; }
+    }
+    if (failed) { return error.Failed; }
+}
+
+void main() {
+    app() catch |e| {
+        if (e != error.Help) { exit(1); }
+    };
+}
