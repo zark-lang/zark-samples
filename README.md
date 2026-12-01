@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/zark-logo-dark-bg.svg">
+    <img src="assets/zark-logo-light-bg.svg" alt="Zark" width="240">
+  </picture>
+</p>
+
 # Zark samples
 
 Small real programs written in [Zark](https://github.com/zark-lang/zark) against common C and C++ libraries. Each folder is a project with its own `zark.toml`: `cd` into it and run `zark run` or `zark build`.
