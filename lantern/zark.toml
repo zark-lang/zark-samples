@@ -9,5 +9,5 @@ main = "src/main.zk"
 # flags = ["-O"]
 
 [dependencies]
-raylib = { git = "https://github.com/raysan5/raylib", rev = "5.5", include = ["src"], sources = ["src/*.c"], defines = ["PLATFORM_DESKTOP", "GRAPHICS_API_OPENGL_33", "_GLFW_X11"], libs = ["GL", "m", "pthread", "dl", "rt", "X11"] }
+raylib = { git = "https://github.com/raysan5/raylib", rev = "5.5", include = ["src", "src/external/glfw/include"], sources = ["src/*.c"], defines = ["PLATFORM_DESKTOP", "GRAPHICS_API_OPENGL_33", "_GLFW_X11"], libs = ["GL", "m", "pthread", "dl", "rt", "X11"] }
 # utils = { path = "../utils" }
