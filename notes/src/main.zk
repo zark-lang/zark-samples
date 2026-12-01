@@ -1,0 +1,158 @@
+import "std/args" as args;
+import "std/fs" as fs;
+import "std/path" as path;
+import "sqlite3.h" as sq;
+
+struct Db {
+    sq::sqlite3* h;
+
+    static !Db open(str file) {
+        u8[4096] buf;
+        sq::sqlite3* h = null;
+        if (sq::sqlite3_open(to_cstr(buf[..], file)?, &h) != sq::SQLITE_OK) {
+            eprintln("notes: cannot open {file}: {cstr(sq::sqlite3_errmsg(h))}");
+            sq::sqlite3_close(h);
+            return error.OpenFailed;
+        }
+        return Db{ .h = h };
+    }
+
+    void close() { sq::sqlite3_close(h); }
+
+    !void exec(u8* sql) {
+        u8* err = null;
+        if (sq::sqlite3_exec(h, sql, null, null, &err) != sq::SQLITE_OK) {
+            eprintln("notes: {cstr(err)}");
+            sq::sqlite3_free(err);
+            return error.Sql;
+        }
+    }
+
+    !sq::sqlite3_stmt* prepare(u8* sql) {
+        sq::sqlite3_stmt* st = null;
+        if (sq::sqlite3_prepare_v2(h, sql, -1, &st, null) != sq::SQLITE_OK) {
+            eprintln("notes: {cstr(sq::sqlite3_errmsg(h))}");
+            return error.Sql;
+        }
+        return st;
+    }
+
+    !void done(sq::sqlite3_stmt* st) {
+        const auto rc = sq::sqlite3_step(st);
+        sq::sqlite3_finalize(st);
+        if (rc != sq::SQLITE_DONE) {
+            eprintln("notes: {cstr(sq::sqlite3_errmsg(h))}");
+            return error.Sql;
+        }
+    }
+}
+
+!void bind(sq::sqlite3_stmt* st, i32 i, str s) {
+    if (sq::sqlite3_bind_text(st, i, s.ptr, s.len as i32, null) != sq::SQLITE_OK) { return error.Sql; }
+}
+
+!void add(Db* db, str text) {
+    const auto st = db.prepare("insert into notes (text, created) values (?1, unixepoch())")?;
+    bind(st, 1, text)?;
+    db.done(st)?;
+    println("added #{sq::sqlite3_last_insert_rowid(db.h)}");
+}
+
+!void list(Db* db, str word, bool all) {
+    const auto st = db.prepare("select id, done, text, datetime(created, 'unixepoch', 'localtime') from notes
+        where (?1 = '' or text like '%' || ?1 || '%') and (?2 or not done) order by id")?;
+    defer sq::sqlite3_finalize(st);
+    bind(st, 1, word)?;
+    sq::sqlite3_bind_int(st, 2, all as i32);
+    auto n = 0;
+    while (sq::sqlite3_step(st) == sq::SQLITE_ROW) {
+        const auto id = sq::sqlite3_column_int64(st, 0);
+        auto mark = " ";
+        if (sq::sqlite3_column_int(st, 1) != 0) { mark = "x"; }
+        const auto text = cstr(sq::sqlite3_column_text(st, 2));
+        const auto when = cstr(sq::sqlite3_column_text(st, 3));
+        println("{id:4} [{mark}] {when}  {text}");
+        n += 1;
+    }
+    if (n == 0) { println("no notes"); }
+}
+
+!void update(Db* db, u8* sql, str id_text, str verb) {
+    const auto id = parse_int(id_text) catch {
+        eprintln("notes: '{id_text}' is not a note number");
+        return error.BadId;
+    };
+    const auto st = db.prepare(sql)?;
+    sq::sqlite3_bind_int64(st, 1, id);
+    db.done(st)?;
+    if (sq::sqlite3_changes(db.h) == 0) {
+        eprintln("notes: no note #{id}");
+        return error.NotFound;
+    }
+    println("{verb} #{id}");
+}
+
+!str default_db(Allocator a) {
+    const auto home = env("HOME") catch {
+        eprintln("notes: HOME is not set, pass --db");
+        return error.NoHome;
+    };
+    const auto dir = path::join(a, [home, ".local", "share", "zark-notes"])?;
+    fs::make_dirs(dir)?;
+    return path::join(a, [dir, "notes.db"])?;
+}
+
+!void app() {
+    auto arena = Arena::init(c_allocator());
+    defer arena.deinit();
+    const auto a = arena.allocator();
+
+    auto p = args::Parser::init(a, "notes", "Notes in a SQLite file.");
+    defer p.deinit();
+    p.positional_usage("add TEXT... | list [WORD] | all [WORD] | done ID | rm ID");
+    p.option("db", 'd', "database file", "")?;
+    p.parse() catch |e| {
+        if (e == error.Help) { return; }
+        return e;
+    };
+
+    const auto rest = p.rest();
+    if (rest.len == 0) {
+        p.print_usage();
+        return error.Usage;
+    }
+
+    auto file = p.get("db");
+    if (file.len == 0) { file = default_db(a)?; }
+    auto db = Db::open(file)?;
+    defer db.close();
+    db.exec("create table if not exists notes (
+        id integer primary key, text text not null, done integer not null default 0, created integer not null)")?;
+
+    const auto cmd = rest[0];
+    const auto words = rest[1..];
+    if (cmd == "add") {
+        if (words.len == 0) {
+            eprintln("notes: add needs some text");
+            return error.Usage;
+        }
+        add(&db, str_join(a, words, " ")?)?;
+    } else if (cmd == "list" || cmd == "all") {
+        auto word = "";
+        if (words.len > 0) { word = words[0]; }
+        list(&db, word, cmd == "all")?;
+    } else if (cmd == "done" && words.len == 1) {
+        update(&db, "update notes set done = 1 where id = ?1", words[0], "done")?;
+    } else if (cmd == "rm" && words.len == 1) {
+        update(&db, "delete from notes where id = ?1", words[0], "removed")?;
+    } else {
+        eprintln("notes: unknown command '{cmd}', see notes --help");
+        return error.Usage;
+    }
+}
+
+void main() {
+    app() catch |e| {
+        if (e != error.Help) { exit(1); }
+    };
+}
