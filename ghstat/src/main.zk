@@ -1,0 +1,117 @@
+import "std/args" as args;
+import "std/json" as json;
+import "curl/curl.h" as c;
+
+u64 on_data(u8* data, u64 size, u64 n, void* user) {
+    const auto body = user as List<u8>*;
+    body.append(data[0..size * n]) catch { return 0; };
+    return size * n;
+}
+
+struct Http {
+    c::CURL* h;
+    c::curl_slist* headers;
+
+    static !Http init(Allocator a) {
+        const auto h = c::curl_easy_init();
+        if (h == null) { return error.CurlInit; }
+        c::curl_slist* headers = c::curl_slist_append(null, "Accept: application/vnd.github+json");
+        const auto token = env("GITHUB_TOKEN") catch "";
+        if (token.len > 0) {
+            const auto line = a.dupz(str_concat(a, ["Authorization: Bearer ", token])?)?;
+            headers = c::curl_slist_append(headers, line);
+        }
+        c::curl_easy_setopt(h, c::CURLOPT_USERAGENT, "zark-ghstat");
+        c::curl_easy_setopt(h, c::CURLOPT_HTTPHEADER, headers);
+        c::curl_easy_setopt(h, c::CURLOPT_FOLLOWLOCATION, 1 as i64);
+        c::curl_easy_setopt(h, c::CURLOPT_WRITEFUNCTION, on_data);
+        return Http{ .h = h, .headers = headers };
+    }
+
+    void deinit() {
+        c::curl_slist_free_all(headers);
+        c::curl_easy_cleanup(h);
+    }
+
+    !i64 get(str url, List<u8>* body) {
+        u8[1024] buf;
+        body.clear();
+        c::curl_easy_setopt(h, c::CURLOPT_URL, to_cstr(buf[..], url)?);
+        c::curl_easy_setopt(h, c::CURLOPT_WRITEDATA, body as void*);
+        const auto rc = c::curl_easy_perform(h);
+        if (rc != c::CURLE_OK) {
+            eprintln("ghstat: {url}: {cstr(c::curl_easy_strerror(rc))}");
+            return error.Network;
+        }
+        i64 status = 0;
+        c::curl_easy_getinfo(h, c::CURLINFO_RESPONSE_CODE, &status);
+        return status;
+    }
+}
+
+!void show(Allocator a, Http* http, str repo) {
+    auto body = List<u8>::init(a);
+    const auto status = http.get(str_concat(a, ["https://api.github.com/repos/", repo])?, &body)?;
+    const auto doc = json::parse(a, body.slice())?;
+    if (status != 200) {
+        eprintln("ghstat: {repo}: {status} {doc.get("message").str_or("request failed")}");
+        return error.NotFound;
+    }
+
+    println("{doc.get("full_name").str_or(repo)}");
+    const auto about = doc.get("description").str_or("");
+    if (about.len > 0) { println("  {about}"); }
+    println("  stars {doc.get("stargazers_count").int_or(0)}, forks {doc.get("forks_count").int_or(0)}, open issues {doc.get("open_issues_count").int_or(0)}");
+    println("  language {doc.get("language").str_or("-")}, license {doc.get("license").get("spdx_id").str_or("-")}");
+    println("  pushed {doc.get("pushed_at").str_or("-")}");
+
+    auto rel = List<u8>::init(a);
+    const auto rs = http.get(str_concat(a, ["https://api.github.com/repos/", repo, "/releases?per_page=1"])?, &rel)?;
+    if (rs != 200) { return; }
+    const auto list = json::parse(a, rel.slice())?;
+    if (list.len() == 0) {
+        println("  no releases");
+        return;
+    }
+    const auto last = list.at(0);
+    auto kind = "release";
+    if (last.get("prerelease").bool_or(false)) { kind = "pre-release"; }
+    println("  latest {kind} {last.get("tag_name").str_or("?")} ({last.get("published_at").str_or("?")})");
+}
+
+!void app() {
+    auto arena = Arena::init(c_allocator());
+    defer arena.deinit();
+    const auto a = arena.allocator();
+
+    auto p = args::Parser::init(a, "ghstat", "Show stars, forks and the latest release of GitHub repositories. Set GITHUB_TOKEN to raise the rate limit.");
+    defer p.deinit();
+    p.positional_usage("OWNER/REPO...");
+    p.parse()?;
+    if (p.rest().len == 0) {
+        p.print_usage();
+        return error.Usage;
+    }
+
+    c::curl_global_init(c::CURL_GLOBAL_DEFAULT);
+    defer c::curl_global_cleanup();
+    auto http = Http::init(a)?;
+    defer http.deinit();
+
+    auto failed = false;
+    for (auto repo : p.rest()) {
+        if (str_find_byte(repo, '/') < 0) {
+            eprintln("ghstat: '{repo}' is not OWNER/REPO");
+            failed = true;
+            continue;
+        }
+        show(a, &http, repo) catch { failed = true; };
+    }
+    if (failed) { return error.Failed; }
+}
+
+void main() {
+    app() catch |e| {
+        if (e != error.Help) { exit(1); }
+    };
+}
