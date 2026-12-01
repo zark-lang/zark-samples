@@ -1,0 +1,94 @@
+import "std/fs" as fs;
+
+const auto MAX_CPUS = 256;
+
+struct Cpu { u64 total; u64 idle; }
+
+struct Proc {
+    i64 pid;
+    str name;
+    u8 state;
+    u64 jiffies;
+    f32 cpu;
+    i64 rss_kb;
+}
+
+struct Mem { i64 total_kb; i64 avail_kb; i64 swap_kb; i64 swap_free_kb; }
+
+!i64 read_cpus(Allocator a, Cpu[] out) {
+    const auto text = read_file(a, "/proc/stat")?;
+    auto n = 0;
+    for (auto line : str_lines(text)) {
+        if (!str_starts_with(line, "cpu")) { break; }
+        if (n >= out.len) { break; }
+        auto it = str_fields(line);
+        _ = it.next();
+        u64 total = 0;
+        u64 idle = 0;
+        auto k = 0;
+        while (it.next()) {
+            const auto v = parse_int(it.part)? as u64;
+            total += v;
+            if (k == 3 || k == 4) { idle += v; }
+            k += 1;
+        }
+        out[n] = Cpu{ .total = total, .idle = idle };
+        n += 1;
+    }
+    return n;
+}
+
+!Mem read_mem(Allocator a) {
+    const auto text = read_file(a, "/proc/meminfo")?;
+    auto m = Mem{};
+    for (auto line : str_lines(text)) {
+        auto it = str_fields(line);
+        if (!it.next()) { continue; }
+        const auto key = it.part;
+        if (!it.next()) { continue; }
+        const auto v = parse_int(it.part) catch 0;
+        if (key == "MemTotal:") { m.total_kb = v; }
+        if (key == "MemAvailable:") { m.avail_kb = v; }
+        if (key == "SwapTotal:") { m.swap_kb = v; }
+        if (key == "SwapFree:") { m.swap_free_kb = v; }
+    }
+    return m;
+}
+
+!bool read_proc(Allocator a, i64 pid, i64 page_kb, Proc* p) {
+    u8[64] buf;
+    const auto path = bprint(buf[..], "/proc/{pid}/stat")?;
+    const auto text = read_file(a, path) catch { return false; };
+    const auto open = str_find_byte(text, '(');
+    auto close = text.len - 1;
+    while (close > 0 && text[close] != ')') { close -= 1; }
+    if (open < 0 || close <= open || close + 2 >= text.len) { return false; }
+
+    auto it = str_fields(text[close + 2..]);
+    auto k = 0;
+    u64 jiffies = 0;
+    u8 state = '?';
+    i64 rss = 0;
+    while (it.next()) {
+        if (k == 0) { state = it.part[0]; }
+        if (k == 11 || k == 12) { jiffies += parse_int(it.part)? as u64; }
+        if (k == 21) {
+            rss = parse_int(it.part)?;
+            break;
+        }
+        k += 1;
+    }
+    *p = Proc{ .pid = pid, .name = text[open + 1..close], .state = state, .jiffies = jiffies, .rss_kb = rss * page_kb };
+    return true;
+}
+
+!void read_procs(Allocator a, i64 page_kb, List<Proc>* out) {
+    auto dir = fs::list_dir(a, "/proc")?;
+    defer dir.deinit();
+    for (auto e : dir.slice()) {
+        if (!(e.kind is fs::Kind::Dir)) { continue; }
+        const auto pid = parse_int(e.name) catch { continue; };
+        auto p = Proc{};
+        if (read_proc(a, pid, page_kb, &p)?) { out.push(p)?; }
+    }
+}

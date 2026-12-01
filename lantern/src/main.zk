@@ -143,12 +143,12 @@ struct Game {
         rl::DrawRectangle(20, 20, 200, 10, rgba(255, 255, 255, 40));
         rl::DrawRectangle(20, 20, (200.0 * light) as i32, 10, rgb(255, 200, 90));
         u8[64] buf;
-        text(buf[..], 20, 40, 20, rgb(230, 230, 240), "score {score}   best {best}");
+        text(buf[..], 20, 40, 20, rl::RAYWHITE, "score {score}   best {best}");
 
         if (over) {
             rl::DrawRectangle(0, 0, W, H, rgba(0, 0, 0, 150));
             centered(buf[..], H / 2 - 40, 40, rgb(255, 200, 90), "the light went out");
-            centered(buf[..], H / 2 + 20, 20, rgb(230, 230, 240), "score {score}, press R to light it again");
+            centered(buf[..], H / 2 + 20, 20, rl::RAYWHITE, "score {score}, press R to light it again");
         }
     }
 }

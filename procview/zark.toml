@@ -1,0 +1,12 @@
+[package]
+name = "procview"
+version = "0.1.0"
+main = "src/main.zk"
+
+[build]
+pkg-config = ["sdl2"]
+libs = ["GL"]
+by_value = ["ImVec2", "ImVec4"]
+
+[dependencies]
+imgui = { git = "https://github.com/ocornut/imgui", rev = "v1.93.1", include = [".", "backends"], sources = ["*.cpp", "backends/imgui_impl_sdl2.cpp", "backends/imgui_impl_opengl3.cpp"], std = "c++17", cflags = ["-fno-exceptions", "-fno-rtti"] }

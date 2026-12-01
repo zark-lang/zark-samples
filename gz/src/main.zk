@@ -37,9 +37,9 @@ const auto CHUNK = 65536;
     z::z_stream s;
     auto rc = 0;
     if (deflating) {
-        rc = z::deflateInit2_(&s, level, z::Z_DEFLATED, 15 + 16, 8, z::Z_DEFAULT_STRATEGY, z::ZLIB_VERSION, sizeof(z::z_stream) as i32);
+        rc = z::deflateInit2_(&s, level, z::Z_DEFLATED, z::MAX_WBITS + 16, 8, z::Z_DEFAULT_STRATEGY, z::ZLIB_VERSION, sizeof(z::z_stream) as i32);
     } else {
-        rc = z::inflateInit2_(&s, 15 + 32, z::ZLIB_VERSION, sizeof(z::z_stream) as i32);
+        rc = z::inflateInit2_(&s, z::MAX_WBITS + 32, z::ZLIB_VERSION, sizeof(z::z_stream) as i32);
     }
     if (rc != z::Z_OK) { return error.ZlibInit; }
     defer {

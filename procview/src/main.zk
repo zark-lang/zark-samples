@@ -1,0 +1,231 @@
+import "ui.hpp" as ui;
+import "proc.zk";
+
+extern i32 getpagesize();
+
+const auto HISTORY = 120;
+
+struct Monitor {
+    Allocator a;
+    Arena snap;
+    List<Proc> procs;
+    HashMap<i64, u64> last;
+    Cpu[MAX_CPUS] prev;
+    f32[MAX_CPUS] usage;
+    i64 cpus;
+    f32[HISTORY] history;
+    i64 head;
+    Mem mem;
+    u64 total_delta;
+    i64 page_kb;
+    u8[64] filter;
+    i32 sort_col;
+    bool sort_desc;
+
+    !void refresh() {
+        snap.deinit();
+        snap = Arena::init(a);
+        const auto sa = snap.allocator();
+
+        Cpu[MAX_CPUS] now;
+        const auto n = read_cpus(sa, now[..])?;
+        cpus = n - 1;
+        total_delta = now[0].total - prev[0].total;
+        for (auto i : 0..n) {
+            const auto dt = now[i].total - prev[i].total;
+            const auto di = now[i].idle - prev[i].idle;
+            usage[i] = 0.0;
+            if (dt > 0 && prev[i].total > 0) { usage[i] = (dt - di) as f32 / dt as f32; }
+            prev[i] = now[i];
+        }
+        history[head] = usage[0] * 100.0;
+        head = (head + 1) % HISTORY;
+        mem = read_mem(sa)?;
+
+        procs = List<Proc>::init(sa);
+        read_procs(sa, page_kb, &procs)?;
+        auto seen = HashMap<i64, u64>::init(a);
+        for (auto i : 0..procs.len) {
+            const auto p = procs.at(i);
+            const auto before = last.get_or(p.pid, p.jiffies);
+            if (total_delta > 0) { p.cpu = (p.jiffies - before) as f32 * 100.0 * cpus as f32 / total_delta as f32; }
+            seen.put(p.pid, p.jiffies)?;
+        }
+        last.deinit();
+        last = seen;
+        this.sort()?;
+    }
+
+    !void sort() {
+        const auto s = procs.slice();
+        match (sort_col) {
+            0 => sort_by(a, s, by_pid)?;
+            1 => sort_by(a, s, by_name)?;
+            2 => sort_by(a, s, by_cpu)?;
+            _ => sort_by(a, s, by_mem)?;
+        }
+        if (sort_desc) {
+            for (auto i : 0..s.len / 2) {
+                const auto t = s[i];
+                s[i] = s[s.len - 1 - i];
+                s[s.len - 1 - i] = t;
+            }
+        }
+    }
+}
+
+bool by_pid(Proc x, Proc y) { return x.pid < y.pid; }
+bool by_name(Proc x, Proc y) { return str_less(x.name, y.name); }
+bool by_cpu(Proc x, Proc y) { return x.cpu < y.cpu || (x.cpu == y.cpu && x.pid < y.pid); }
+bool by_mem(Proc x, Proc y) { return x.rss_kb < y.rss_kb || (x.rss_kb == y.rss_kb && x.pid < y.pid); }
+
+u8* z(u8[] buf, Fmt f) {
+    const auto s = bprint(buf[0..buf.len - 1], f) catch "";
+    buf[s.len] = 0;
+    return buf.ptr;
+}
+
+ui::ImVec2 v2(f32 x, f32 y) { return ui::ImVec2(x, y); }
+
+f32 gib(i64 kb) { return kb as f32 / 1048576.0; }
+
+!void draw(Monitor* m) {
+    u8[256] buf;
+    const auto vp = ui::ImGui::GetMainViewport();
+    ui::ImGui::SetNextWindowPos_1(vp.WorkPos);
+    ui::ImGui::SetNextWindowSize_1(vp.WorkSize);
+    ui::ImGui::Begin("procview", null, ui::ImGuiWindowFlags_NoDecoration | ui::ImGuiWindowFlags_NoMove | ui::ImGuiWindowFlags_NoSavedSettings | ui::ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+    ui::ImGui::SeparatorText(z(buf[..], "CPU  {m.usage[0] * 100.0:.0}%  ({m.cpus} cores)"));
+    f32[HISTORY] ordered;
+    for (auto i : 0..HISTORY) { ordered[i] = m.history[(m.head + i) % HISTORY]; }
+    ui::ImGui::PlotLines_u8pc_f32pc_i32_i32_u8pc_f32_f32_ImVec2_i32("##cpu", &ordered[0], HISTORY, 0, null, 0.0, 100.0, v2(-1.0, 90.0), sizeof(f32) as i32);
+
+    const auto per_row = 4;
+    const auto width = (ui::ImGui::GetContentRegionAvail().x - 8.0 * (per_row - 1) as f32) / per_row as f32;
+    for (auto i : 0..m.cpus) {
+        if (i % per_row != 0) { ui::ImGui::SameLine(0.0, 8.0); }
+        ui::ImGui::ProgressBar(m.usage[i + 1], v2(width, 0.0), z(buf[..], "cpu{i}  {m.usage[i + 1] * 100.0:.0}%"));
+    }
+
+    const auto used = m.mem.total_kb - m.mem.avail_kb;
+    ui::ImGui::SeparatorText("Memory");
+    ui::ImGui::ProgressBar(used as f32 / m.mem.total_kb as f32, v2(-1.0, 0.0), z(buf[..], "{gib(used):.1} / {gib(m.mem.total_kb):.1} GiB"));
+    if (m.mem.swap_kb > 0) {
+        const auto sused = m.mem.swap_kb - m.mem.swap_free_kb;
+        ui::ImGui::ProgressBar(sused as f32 / m.mem.swap_kb as f32, v2(-1.0, 0.0), z(buf[..], "swap {gib(sused):.1} / {gib(m.mem.swap_kb):.1} GiB"));
+    }
+
+    ui::ImGui::SeparatorText(z(buf[..], "Processes  {m.procs.len}"));
+    ui::ImGui::SetNextItemWidth(-1.0);
+    ui::ImGui::InputTextWithHint("##filter", "filter by name", &m.filter[0], 64, 0, null, null);
+    const auto needle = cstr(&m.filter[0]);
+
+    const auto flags = ui::ImGuiTableFlags_Sortable | ui::ImGuiTableFlags_RowBg | ui::ImGuiTableFlags_BordersInnerV | ui::ImGuiTableFlags_ScrollY | ui::ImGuiTableFlags_Resizable | ui::ImGuiTableFlags_SizingStretchProp;
+    if (ui::ImGui::BeginTable("procs", 5, flags, v2(0.0, 0.0), 0.0)) {
+        ui::ImGui::TableSetupScrollFreeze(0, 1);
+        ui::ImGui::TableSetupColumn("PID", ui::ImGuiTableColumnFlags_WidthFixed, 70.0, 0);
+        ui::ImGui::TableSetupColumn("Name", 0, 3.0, 1);
+        ui::ImGui::TableSetupColumn("CPU %", ui::ImGuiTableColumnFlags_WidthFixed | ui::ImGuiTableColumnFlags_PreferSortDescending, 70.0, 2);
+        ui::ImGui::TableSetupColumn("Memory", ui::ImGuiTableColumnFlags_WidthFixed | ui::ImGuiTableColumnFlags_PreferSortDescending | ui::ImGuiTableColumnFlags_DefaultSort, 90.0, 3);
+        ui::ImGui::TableSetupColumn("State", ui::ImGuiTableColumnFlags_WidthFixed, 50.0, 4);
+        ui::ImGui::TableHeadersRow();
+
+        const auto specs = ui::ImGui::TableGetSortSpecs();
+        if (specs != null && specs.SpecsDirty && specs.SpecsCount > 0) {
+            m.sort_col = specs.Specs[0].ColumnUserID as i32;
+            m.sort_desc = specs.Specs[0].SortDirection == ui::ImGuiSortDirection_Descending;
+            m.sort()?;
+            specs.SpecsDirty = false;
+        }
+
+        for (auto p : m.procs) {
+            if (needle.len > 0 && str_find(p.name, needle) < 0) { continue; }
+            ui::ImGui::TableNextRow(0, 0.0);
+            ui::ImGui::TableNextColumn();
+            ui::ImGui::Text(z(buf[..], "{p.pid}"));
+            ui::ImGui::TableNextColumn();
+            ui::ImGui::TextUnformatted(p.name.ptr, p.name.ptr + p.name.len);
+            ui::ImGui::TableNextColumn();
+            ui::ImGui::Text(z(buf[..], "{p.cpu:.1}"));
+            ui::ImGui::TableNextColumn();
+            ui::ImGui::Text(z(buf[..], "{p.rss_kb / 1024} MiB"));
+            ui::ImGui::TableNextColumn();
+            ui::ImGui::Text(z(buf[..], "{p.state:c}"));
+        }
+        ui::ImGui::EndTable();
+    }
+    ui::ImGui::End();
+}
+
+!void app() {
+    if (ui::SDL_Init(ui::SDL_INIT_VIDEO) != 0) {
+        eprintln("procview: SDL_Init: {cstr(ui::SDL_GetError())}");
+        return error.Sdl;
+    }
+    defer ui::SDL_Quit();
+    ui::SDL_GL_SetAttribute(ui::SDL_GL_CONTEXT_PROFILE_MASK, ui::SDL_GL_CONTEXT_PROFILE_CORE);
+    ui::SDL_GL_SetAttribute(ui::SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    ui::SDL_GL_SetAttribute(ui::SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    ui::SDL_GL_SetAttribute(ui::SDL_GL_DOUBLEBUFFER, 1);
+    const auto win = ui::SDL_CreateWindow("procview", ui::SDL_WINDOWPOS_CENTERED_MASK, ui::SDL_WINDOWPOS_CENTERED_MASK, 900, 700, ui::SDL_WINDOW_OPENGL | ui::SDL_WINDOW_RESIZABLE | ui::SDL_WINDOW_ALLOW_HIGHDPI);
+    if (win == null) {
+        eprintln("procview: SDL_CreateWindow: {cstr(ui::SDL_GetError())}");
+        return error.Sdl;
+    }
+    defer ui::SDL_DestroyWindow(win);
+    const auto ctx = ui::SDL_GL_CreateContext(win);
+    if (ctx == null) {
+        eprintln("procview: SDL_GL_CreateContext: {cstr(ui::SDL_GetError())}");
+        return error.Sdl;
+    }
+    defer ui::SDL_GL_DeleteContext(ctx);
+    ui::SDL_GL_SetSwapInterval(1);
+
+    ui::ImGui::CreateContext(null);
+    defer ui::ImGui::DestroyContext(null);
+    ui::ImGui::GetIO().IniFilename = null;
+    ui::ImGui::StyleColorsDark(null);
+    ui::ImGui_ImplSDL2_InitForOpenGL(win, ctx);
+    defer ui::ImGui_ImplSDL2_Shutdown();
+    ui::ImGui_ImplOpenGL3_Init("#version 330");
+    defer ui::ImGui_ImplOpenGL3_Shutdown();
+
+    const auto a = c_allocator();
+    auto m = Monitor{ .a = a, .snap = Arena::init(a), .last = HashMap<i64, u64>::init(a), .page_kb = (getpagesize() / 1024) as i64, .sort_col = 3, .sort_desc = true };
+    defer m.snap.deinit();
+    defer m.last.deinit();
+    m.refresh()?;
+
+    auto next = ui::SDL_GetTicks64() + 1000;
+    auto running = true;
+    while (running) {
+        auto ev = ui::SDL_Event{};
+        while (ui::SDL_PollEvent(&ev) != 0) {
+            ui::ImGui_ImplSDL2_ProcessEvent(&ev);
+            if (*ev.as_type() == ui::SDL_QUIT) { running = false; }
+        }
+        if (ui::SDL_GetTicks64() >= next) {
+            m.refresh()?;
+            next += 1000;
+        }
+        ui::ImGui_ImplOpenGL3_NewFrame();
+        ui::ImGui_ImplSDL2_NewFrame();
+        ui::ImGui::NewFrame();
+        draw(&m)?;
+        ui::ImGui::Render();
+
+        i32 w = 0;
+        i32 h = 0;
+        ui::SDL_GL_GetDrawableSize(win, &w, &h);
+        ui::glViewport(0, 0, w, h);
+        ui::glClearColor(0.08, 0.09, 0.11, 1.0);
+        ui::glClear(ui::GL_COLOR_BUFFER_BIT);
+        ui::ImGui_ImplOpenGL3_RenderDrawData(ui::ImGui::GetDrawData());
+        ui::SDL_GL_SwapWindow(win);
+    }
+}
+
+void main() {
+    app() catch { exit(1); };
+}
